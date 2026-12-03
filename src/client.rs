@@ -5,7 +5,7 @@ use std::sync::Arc;
 use base64::{engine::general_purpose, Engine as _};
 use futures::Stream;
 use http::{header::USER_AGENT, HeaderMap, HeaderValue, Method};
-use rtcm_rs::{Message, MessageFrame};
+use rtcm_rs::{rtcm_error::RtcmError, Message, MessageFrame};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt},
@@ -25,6 +25,65 @@ use crate::{
     snip::ServerInfo,
     NtripClientError,
 };
+
+/// Consecutive corrupted frames (CRC errors, invalid preambles) that close the connection:
+/// the stream is not an RTCM stream
+const MAX_CONSECUTIVE_ERRORS: usize = 32;
+
+/// Extracts the RTCM frames of a byte stream, whose frames may be split over several reads
+/// (TCP segments), or corrupted.
+#[derive(Debug, Default)]
+struct FrameParser {
+    /// Corrupted frames since the last valid frame
+    consecutive_errors: usize,
+}
+
+impl FrameParser {
+    /// Parses all complete frames of `buff`, consumes them, and leaves an incomplete frame
+    /// (if any) at the beginning of `buff`, to be completed by the next read.
+    fn parse(&mut self, buff: &mut Vec<u8>) -> Vec<(Message, Vec<u8>)> {
+        let mut frames = Vec::new();
+
+        loop {
+            // synchronization: next preamble
+            match buff.iter().position(|b| *b == 0xd3) {
+                Some(0) => {},
+                Some(i) => {
+                    trace!("Skipping {} bytes to the next potential frame", i);
+                    buff.drain(..i);
+                },
+                None => {
+                    buff.clear();
+                    return frames;
+                },
+            }
+
+            // header: preamble, length
+            if buff.len() < 6 {
+                return frames;
+            }
+
+            match MessageFrame::new(&buff[..]) {
+                Ok(frame) => {
+                    let len = frame.frame_len();
+                    frames.push((frame.get_message(), buff[..len].to_vec()));
+                    buff.drain(..len);
+                    self.consecutive_errors = 0;
+                },
+                Err(RtcmError::Incomplete) => {
+                    // frame split over several reads: wait for the next one
+                    return frames;
+                },
+                Err(e) => {
+                    // corrupted frame, or 0xd3 within other data: skip this preamble
+                    self.consecutive_errors += 1;
+                    debug!("RTCM frame error: {} (skipping 1 byte)", e);
+                    buff.drain(..1);
+                },
+            }
+        }
+    }
+}
 
 /// NTRIP Client, used to connect to an NTRIP (RTCM) service.
 /// When "mounted", the [NtripHandle] allows real-time messaging
@@ -320,6 +379,17 @@ impl NtripClient {
         // Parse out response status
         let r = String::from_utf8_lossy(&buff[..n]);
         match r.lines().next() {
+            Some(status) if status.starts_with("SOURCETABLE") => {
+                // NTRIP casters answer an unknown (or offline) mount point with their source table
+                error!(
+                    "NTRIP server returned its source table: unknown mount point {}",
+                    mount
+                );
+                return Err(NtripClientError::ResponseError(format!(
+                    "unknown mount point \"{}\" (source table returned)",
+                    mount
+                )));
+            },
             Some(status) if status.contains("200 OK") => {
                 trace!("Got 200 OK response");
             },
@@ -346,8 +416,8 @@ impl NtripClient {
 
         let mut exit_rx = exit_tx.subscribe();
         let rx_handle = tokio::task::spawn(async move {
-            // Track parse errors so we can drop data (or abort) if needed
-            let mut error_count = 0;
+            // Frames split over several reads, corrupted frames
+            let mut parser = FrameParser::default();
 
             'listener: loop {
                 select! {
@@ -356,58 +426,26 @@ impl NtripClient {
                             trace!("Read {} bytes, current buffer {} bytes", n, buff.len());
                             trace!("Appended {:02x?}", &buff[buff.len()-n..][..n]);
 
+                            // Parse out the complete RTCM frames (including the data received
+                            // with the response of the caster)
+                            for (message, raw_data) in parser.parse(&mut buff) {
+                                trace!("Parsed RTCM message: {:?} ({} bytes)", message, raw_data.len());
+                                if ntrip_tx.send((message, raw_data)).is_err() {
+                                    debug!("NTRIP handle dropped");
+                                    break 'listener;
+                                }
+                            }
+
                             // Handle zero length read (connection closed)
                             if n == 0 {
                                 warn!("Zero length response");
                                 break 'listener;
                             }
 
-                            // Trim any non-message data from the start of the buffer
-                            if buff[0] != 0xd3 {
-                                if let Some(i) = buff.iter().enumerate().find(|(_i, b)| **b == 0xd3) {
-                                    warn!("Trimming buffer to next potential frame start at index {}", i.0);
-                                    buff.drain(..i.0);
-
-                                    assert_eq!(buff[0], 0xd3);
-                                }
-                            }
-
-                            // While we have enough data for a header,
-                            // parse out RTCM messages
-                            while buff.len() > 6 {
-                                // Attempt to parse frames
-                                match MessageFrame::new(&buff[..]) {
-                                    Ok(f) => {
-                                        // Parse out message from frame
-                                        let m = f.get_message();
-
-                                        trace!("Parsed RTCM message: {:?} (consumed {} bytes)", m, f.frame_len());
-
-                                        // Emit message
-                                        let raw_data = buff[..f.frame_len()].to_vec();
-                                        ntrip_tx.send((m, raw_data)).unwrap();
-
-                                        // Remove parsed data from the buffer
-                                        let _ = buff.drain(..f.frame_len());
-
-                                        // Reset error counter
-                                        error_count = 0;
-                                    },
-                                    Err(e) => {
-                                        warn!("RTCM parse error: {} (count: {})", e, error_count);
-
-                                        // Update error counter
-                                        error_count += 1;
-
-                                        // If we keep getting errors, abort the connection
-                                        if error_count >= 5 {
-                                            error!("Too many parse errors, closing connection");
-                                            break 'listener;
-                                        }
-
-                                        break;
-                                    }
-                                }
+                            // If we keep getting corrupted frames, this is not an RTCM stream
+                            if parser.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                                error!("Too many corrupted frames, closing connection");
+                                break 'listener;
                             }
                         },
                         Err(e) => {
@@ -459,6 +497,168 @@ impl Stream for NtripHandle<UnboundedReceiver<(Message, Vec<u8>)>> {
 impl<RX> Drop for NtripHandle<RX> {
     fn drop(&mut self) {
         let _ = self.exit_tx.send(());
+    }
+}
+
+#[cfg(test)]
+mod parser {
+    use super::*;
+    use rtcm_rs::{msg::Msg1005T, MessageBuilder};
+
+    fn frame(id: u16) -> Vec<u8> {
+        let message = Message::Msg1005(Msg1005T {
+            reference_station_id: id,
+            antenna_ref_point_ecef_x_m: 4_201_000.0,
+            antenna_ref_point_ecef_y_m: 177_000.0,
+            antenna_ref_point_ecef_z_m: 4_779_000.0,
+            ..Default::default()
+        });
+        MessageBuilder::new()
+            .build_message(&message)
+            .unwrap()
+            .to_vec()
+    }
+
+    fn ids(frames: &[(Message, Vec<u8>)]) -> Vec<u16> {
+        frames
+            .iter()
+            .map(|(m, _)| match m {
+                Message::Msg1005(m) => m.reference_station_id,
+                _ => panic!("unexpected message"),
+            })
+            .collect()
+    }
+
+    /// Frames split over many reads (TCP segments): nothing is lost, no error
+    #[test]
+    fn split_frames() {
+        let stream = (1..=10).flat_map(frame).collect::<Vec<_>>();
+
+        for chunk in [1, 2, 3, 7, 19, 64, 1000] {
+            let mut parser = FrameParser::default();
+            let (mut buff, mut frames) = (Vec::new(), Vec::new());
+
+            for bytes in stream.chunks(chunk) {
+                buff.extend_from_slice(bytes);
+                frames.extend(parser.parse(&mut buff));
+                assert_eq!(parser.consecutive_errors, 0, "chunks of {} bytes", chunk);
+            }
+
+            assert_eq!(
+                ids(&frames),
+                (1..=10).collect::<Vec<_>>(),
+                "chunks of {} bytes",
+                chunk
+            );
+            assert!(buff.is_empty());
+        }
+    }
+
+    /// Corrupted frames and other data are skipped, the stream resynchronizes
+    #[test]
+    fn corrupted_frames() {
+        let mut corrupted = frame(2);
+        let len = corrupted.len();
+        corrupted[len - 1] ^= 0xff; // CRC
+
+        let mut stream = b"ICY 200 OK\r\n\r\n".to_vec();
+        stream.extend(frame(1));
+        stream.extend(corrupted);
+        stream.extend([0xd3, 0x00, 0x13, 0x42]); // false preamble
+        stream.extend(b"$GPGGA,garbage*00\r\n");
+        stream.extend(frame(3));
+
+        let mut parser = FrameParser::default();
+        let mut buff = stream;
+        let frames = parser.parse(&mut buff);
+
+        assert_eq!(ids(&frames), [1, 3]);
+        assert_eq!(
+            parser.consecutive_errors, 0,
+            "reset by the last valid frame"
+        );
+        assert!(buff.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod caster {
+    use super::*;
+    use futures::StreamExt;
+    use rtcm_rs::{msg::Msg1005T, MessageBuilder};
+    use tokio::net::TcpListener;
+
+    /// Local caster: answers `response`, then streams `data` one byte at a time
+    async fn caster(response: &'static [u8], data: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(response).await.unwrap();
+            for byte in data {
+                if socket.write_all(&[byte]).await.is_err() {
+                    return;
+                }
+                socket.flush().await.unwrap();
+            }
+        });
+        port
+    }
+
+    fn config(port: u16) -> NtripConfig {
+        NtripConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            use_tls: false,
+        }
+    }
+
+    /// Frames received one byte at a time: the connection remains open, nothing is lost
+    #[tokio::test]
+    async fn byte_per_byte() {
+        let mut data = Vec::new();
+        for id in 1..=5 {
+            let message = Message::Msg1005(Msg1005T {
+                reference_station_id: id,
+                ..Default::default()
+            });
+            data.extend(MessageBuilder::new().build_message(&message).unwrap());
+        }
+
+        let port = caster(b"ICY 200 OK\r\n\r\n", data).await;
+        let mut client = NtripClient::new(config(port), NtripCredentials::default())
+            .await
+            .unwrap();
+        let handle = client.mount("MOUNT").await.unwrap();
+
+        let ids = handle
+            .map(|(m, _)| match m {
+                Message::Msg1005(m) => m.reference_station_id,
+                _ => 0,
+            })
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+    }
+
+    /// Unknown mount point: the caster returns its source table
+    #[tokio::test]
+    async fn source_table() {
+        let port = caster(
+            b"SOURCETABLE 200 OK\r\nContent-Type: text/plain\r\n\r\nSTR;CT;CT;RTCM 3.3;\r\nENDSOURCETABLE\r\n",
+            vec![],
+        )
+        .await;
+        let mut client = NtripClient::new(config(port), NtripCredentials::default())
+            .await
+            .unwrap();
+        let error = client.mount("UNKNOWN").await.err().unwrap();
+        assert!(
+            matches!(error, NtripClientError::ResponseError(ref s) if s.contains("unknown mount point"))
+        );
     }
 }
 
